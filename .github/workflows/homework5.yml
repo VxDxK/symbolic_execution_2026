@@ -1,0 +1,47 @@
+name: Homework 5
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  generate-and-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install Z3
+        run: sudo apt-get update && sudo apt-get install -y build-essential libz3-dev
+      - name: Configure environment
+        run: |
+          cat > .env <<'ENV'
+          CGO_ENABLED=1
+          CGO_CFLAGS=-I/usr/include
+          CGO_LDFLAGS=-L/usr/lib/x86_64-linux-gnu
+          ENV
+      - name: Build and verify
+        run: |
+          set -a
+          source .env
+          set +a
+          make build
+          make test
+          make examples
+      - name: Generate tests and measure coverage
+        run: |
+          set -a
+          source .env
+          set +a
+          go run ./homework5 ./homework3/examples/test_functions.go | tee homework5-coverage.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: homework5-tests-and-coverage
+          path: |
+            homework3/examples/test_functions_test.go
+            homework5-coverage.txt
