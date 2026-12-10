@@ -37,6 +37,8 @@ type SymbolicMemory struct {
 	layouts   map[string]*symbolic.TypeInfo
 	allocated []*symbolic.Ref
 	inputs    []*symbolic.Ref
+	cells     map[cellRegion]cellStorage
+	objects   []symbolic.SymbolicExpression
 }
 
 func NewSymbolicMemory() SymbolicMemory {
@@ -44,6 +46,7 @@ func NewSymbolicMemory() SymbolicMemory {
 		family:  &memoryFamily{id: nextFamily.Add(1)},
 		regions: make(map[string]symbolic.SymbolicExpression),
 		layouts: make(map[string]*symbolic.TypeInfo),
+		cells:   make(map[cellRegion]cellStorage),
 	}
 }
 
@@ -151,6 +154,11 @@ func (mem *SymbolicMemory) Constraints() symbolic.SymbolicExpression {
 
 func (mem *SymbolicMemory) Clone() *SymbolicMemory {
 	result := *mem
+	result.cells = make(map[cellRegion]cellStorage, len(mem.cells))
+	for key, region := range mem.cells {
+		result.cells[key] = region
+	}
+	result.objects = append([]symbolic.SymbolicExpression(nil), mem.objects...)
 	result.regions = make(map[string]symbolic.SymbolicExpression, len(mem.regions))
 	for key, value := range mem.regions {
 		result.regions[key] = value

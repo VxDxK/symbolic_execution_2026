@@ -16,6 +16,7 @@ type Z3Translator struct {
 	ctx    *z3.Context
 	config *z3.Config
 	vars   map[string]cachedVariable
+	stores map[*symbolic.ArrayStore]z3.Array
 	err    error
 }
 
@@ -30,6 +31,7 @@ func (zt *Z3Translator) GetContext() interface{} { return zt.ctx }
 
 func (zt *Z3Translator) Reset() {
 	zt.vars = make(map[string]cachedVariable)
+	zt.stores = nil
 	zt.err = nil
 }
 
@@ -104,13 +106,21 @@ func (zt *Z3Translator) VisitArraySelect(expr *symbolic.ArraySelect) interface{}
 	return array.(z3.Array).Select(index.(z3.Value))
 }
 func (zt *Z3Translator) VisitArrayStore(expr *symbolic.ArrayStore) interface{} {
+	if cached, ok := zt.stores[expr]; ok {
+		return cached
+	}
 	array := expr.Array().Accept(zt)
 	index := expr.Index().Accept(zt)
 	value := expr.Value().Accept(zt)
 	if zt.err != nil {
 		return nil
 	}
-	return array.(z3.Array).Store(index.(z3.Value), value.(z3.Value))
+	result := array.(z3.Array).Store(index.(z3.Value), value.(z3.Value))
+	if zt.stores == nil {
+		zt.stores = make(map[*symbolic.ArrayStore]z3.Array)
+	}
+	zt.stores[expr] = result
+	return result
 }
 
 func (zt *Z3Translator) VisitIntConstant(expr *symbolic.IntConstant) interface{} {
