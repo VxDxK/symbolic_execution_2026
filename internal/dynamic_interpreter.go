@@ -15,6 +15,7 @@ import (
 )
 
 const maxBlockVisits = 32
+const maxCallDepth = 16
 
 type ExecutionStatus string
 
@@ -32,8 +33,22 @@ type Interpreter struct {
 	Heap          memory.Memory
 	Status        ExecutionStatus
 	Diagnostic    string
-	blockVisits   map[*ssa.BasicBlock]int
+	inputs        []symbolic.SymbolicExpression
+	initialHeap   *memory.SymbolicMemory
+	cells         *memory.SymbolicMemory
+	coverage      map[controlFlowEdge]bool
 	pathFormula   z3.Bool
+	guards        *pathGuard
+}
+
+type controlFlowEdge struct {
+	from, to *ssa.BasicBlock
+}
+
+type pathGuard struct {
+	id       uint64
+	opposite z3.Bool
+	previous *pathGuard
 }
 
 type CallStackFrame struct {
@@ -44,6 +59,8 @@ type CallStackFrame struct {
 	CurrentBlock     *ssa.BasicBlock
 	PreviousBlock    *ssa.BasicBlock
 	InstructionIndex int
+	blockVisits      map[*ssa.BasicBlock]int
+	tuples           map[string][]symbolic.SymbolicExpression
 }
 
 func (interpreter *Interpreter) frame() *CallStackFrame {
@@ -52,9 +69,15 @@ func (interpreter *Interpreter) frame() *CallStackFrame {
 
 func (interpreter *Interpreter) clone() Interpreter {
 	result := *interpreter
-	result.blockVisits = make(map[*ssa.BasicBlock]int, len(interpreter.blockVisits))
-	for block, visits := range interpreter.blockVisits {
-		result.blockVisits[block] = visits
+	if interpreter.coverage != nil {
+		result.coverage = make(map[controlFlowEdge]bool, len(interpreter.coverage))
+		for block := range interpreter.coverage {
+			result.coverage[block] = true
+		}
+	}
+	if interpreter.cells != nil {
+		result.cells = interpreter.cells.Clone()
+		result.Heap = result.cells
 	}
 	result.CallStack = append([]CallStackFrame(nil), interpreter.CallStack...)
 	for i := range result.CallStack {
@@ -63,22 +86,33 @@ func (interpreter *Interpreter) clone() Interpreter {
 		for name, value := range interpreter.CallStack[i].LocalMemory {
 			frame.LocalMemory[name] = value
 		}
+		frame.blockVisits = make(map[*ssa.BasicBlock]int)
+		for block, count := range interpreter.CallStack[i].blockVisits {
+			frame.blockVisits[block] = count
+		}
+		frame.tuples = make(map[string][]symbolic.SymbolicExpression)
+		for name, values := range interpreter.CallStack[i].tuples {
+			frame.tuples[name] = values
+		}
 		frame.ReturnValues = append([]symbolic.SymbolicExpression(nil), frame.ReturnValues...)
 	}
 	return result
 }
 
 func (interpreter *Interpreter) enter(block *ssa.BasicBlock) {
-	if interpreter.blockVisits == nil {
-		interpreter.blockVisits = make(map[*ssa.BasicBlock]int)
+	if interpreter.coverage != nil {
+		interpreter.coverage[controlFlowEdge{interpreter.frame().CurrentBlock, block}] = true
 	}
-	interpreter.blockVisits[block]++
-	if interpreter.blockVisits[block] > maxBlockVisits {
+	frame := interpreter.frame()
+	if frame.blockVisits == nil {
+		frame.blockVisits = make(map[*ssa.BasicBlock]int)
+	}
+	frame.blockVisits[block]++
+	if frame.blockVisits[block] > maxBlockVisits {
 		interpreter.Status = LimitReached
 		interpreter.Diagnostic = "block visit limit reached"
 		return
 	}
-	frame := interpreter.frame()
 	frame.PreviousBlock, frame.CurrentBlock, frame.InstructionIndex = frame.CurrentBlock, block, 0
 	predecessor := -1
 	for i, pred := range block.Preds {
@@ -108,13 +142,25 @@ func (interpreter *Interpreter) restrict(condition symbolic.SymbolicExpression) 
 	if literal, ok := condition.(*symbolic.BoolConstant); ok {
 		return literal.Value
 	}
-	interpreter.PathCondition = symbolic.NewLogicalOperation([]symbolic.SymbolicExpression{interpreter.PathCondition, condition}, symbolic.AND)
-	value, err := interpreter.Analyser.Z3Translator.TranslateExpression(condition)
-	if err != nil {
-		panic(fmt.Sprintf("analysis: translate path: %v", err))
+	guard := scalarZ3(interpreter.Analyser.Z3Translator, condition).(z3.Bool)
+	id := guard.AsAST().ID()
+	opposite := guard.Not()
+	for previous := interpreter.guards; previous != nil; previous = previous.previous {
+		switch id {
+		case previous.id:
+			return true
+		case previous.opposite.AsAST().ID():
+			return false
+		}
 	}
-	interpreter.pathFormula = interpreter.pathFormula.And(value.(z3.Bool))
-	return interpreter.Analyser.feasible(interpreter.pathFormula)
+	formula := interpreter.pathFormula.And(guard)
+	if !interpreter.Analyser.feasible(formula) {
+		return false
+	}
+	interpreter.guards = &pathGuard{id: id, opposite: opposite, previous: interpreter.guards}
+	interpreter.PathCondition = symbolic.NewLogicalOperation([]symbolic.SymbolicExpression{interpreter.PathCondition, condition}, symbolic.AND)
+	interpreter.pathFormula = formula
+	return true
 }
 
 func negate(condition symbolic.SymbolicExpression) symbolic.SymbolicExpression {
@@ -125,6 +171,9 @@ func negate(condition symbolic.SymbolicExpression) symbolic.SymbolicExpression {
 }
 
 func (interpreter *Interpreter) interpretDynamically(element ssa.Instruction) []Interpreter {
+	if states, handled := interpreter.interpretMemory(element); handled {
+		return states
+	}
 	switch instruction := element.(type) {
 	case *ssa.If:
 		condition := interpreter.resolveExpression(instruction.Cond)
@@ -147,23 +196,42 @@ func (interpreter *Interpreter) interpretDynamically(element ssa.Instruction) []
 		if len(frame.ReturnValues) > 0 {
 			frame.ReturnValue = frame.ReturnValues[0]
 		}
-		interpreter.Status = Returned
+		if len(interpreter.CallStack) == 1 {
+			interpreter.Status = Returned
+			break
+		}
+		results := frame.ReturnValues
+		interpreter.CallStack = interpreter.CallStack[:len(interpreter.CallStack)-1]
+		caller := interpreter.frame()
+		call := caller.CurrentBlock.Instrs[caller.InstructionIndex].(*ssa.Call)
+		switch len(results) {
+		case 0:
+		case 1:
+			caller.LocalMemory[valueKey(call)] = results[0]
+		default:
+			if caller.tuples == nil {
+				caller.tuples = make(map[string][]symbolic.SymbolicExpression)
+			}
+			caller.tuples[valueKey(call)] = results
+		}
+		caller.InstructionIndex++
 	case *ssa.Panic:
 		interpreter.Status = Panicked
 		interpreter.Diagnostic = "explicit panic"
 		if boxed, ok := instruction.X.(*ssa.MakeInterface); ok {
 			if literal, ok := boxed.X.(*ssa.Const); ok {
-				interpreter.Diagnostic = literal.Value.ExactString()
+				interpreter.Diagnostic = func() string {
+					if literal.Value == nil {
+						return "nil"
+					}
+					return literal.Value.ExactString()
+				}()
 			}
 		}
-	case *ssa.MakeInterface:
-		// SSA boxes panic arguments even though general interface operations are excluded.
-		for _, referrer := range *instruction.Referrers() {
-			if _, ok := referrer.(*ssa.Panic); !ok {
-				panic("analysis: interface operations are unsupported")
-			}
-		}
-		interpreter.frame().InstructionIndex++
+	case *ssa.Call:
+		interpreter.call(instruction)
+	case *ssa.Extract:
+		interpreter.bind(instruction, interpreter.frame().tuples[valueKey(instruction.Tuple)][instruction.Index])
 	case *ssa.DebugRef:
 		interpreter.frame().InstructionIndex++
 	case *ssa.BinOp:
@@ -218,6 +286,12 @@ func (interpreter *Interpreter) assign(value ssa.Value) {
 
 func (interpreter *Interpreter) resolveExpression(value ssa.Value) symbolic.SymbolicExpression {
 	if literal, ok := value.(*ssa.Const); ok {
+		if literal.IsNil() {
+			return zeroGoValue(literal.Type())
+		}
+		if basic, ok := literal.Type().Underlying().(*types.Basic); ok && basic.Info()&types.IsString != 0 {
+			return &runtimeValue{text: constant.StringVal(literal.Value)}
+		}
 		t := expressionType(literal.Type())
 		if t == symbolic.BoolType {
 			return symbolic.NewBoolConstant(constant.BoolVal(literal.Value))
@@ -226,7 +300,12 @@ func (interpreter *Interpreter) resolveExpression(value ssa.Value) symbolic.Symb
 			value, _ := constant.Float64Val(literal.Value)
 			return symbolic.NewFloatConstant(value)
 		}
-		number, ok := new(big.Int).SetString(literal.Value.ExactString(), 10)
+		number, ok := new(big.Int).SetString(func() string {
+			if literal.Value == nil {
+				return "nil"
+			}
+			return literal.Value.ExactString()
+		}(), 10)
 		if !ok {
 			panic("analysis: invalid integer constant")
 		}
@@ -242,6 +321,9 @@ func (interpreter *Interpreter) evaluate(value ssa.Value) symbolic.SymbolicExpre
 	switch instruction := value.(type) {
 	case *ssa.BinOp:
 		left, right := interpreter.resolveExpression(instruction.X), interpreter.resolveExpression(instruction.Y)
+		if _, ok := left.(*runtimeValue); ok {
+			return interpreter.compareValues(left, right, instruction.Op)
+		}
 		operators := map[token.Token]symbolic.BinaryOperator{
 			token.ADD: symbolic.ADD, token.SUB: symbolic.SUB, token.MUL: symbolic.MUL, token.QUO: symbolic.DIV, token.REM: symbolic.MOD,
 			token.AND: symbolic.BIT_AND, token.OR: symbolic.BIT_OR, token.XOR: symbolic.BIT_XOR, token.SHL: symbolic.SHL, token.SHR: symbolic.SHR,
@@ -267,6 +349,9 @@ func (interpreter *Interpreter) evaluate(value ssa.Value) symbolic.SymbolicExpre
 		return symbolic.NewConversion(interpreter.resolveExpression(instruction.X), expressionType(instruction.Type()))
 	case *ssa.ChangeType:
 		operand := interpreter.resolveExpression(instruction.X)
+		if _, ok := operand.(*runtimeValue); ok {
+			return operand
+		}
 		target := expressionType(instruction.Type())
 		if operand.Type() == target {
 			return operand
@@ -277,6 +362,10 @@ func (interpreter *Interpreter) evaluate(value ssa.Value) symbolic.SymbolicExpre
 }
 
 func (interpreter *Interpreter) fold(expression symbolic.SymbolicExpression) symbolic.SymbolicExpression {
+	switch expression.(type) {
+	case *runtimeValue, *translatedValue, *symbolic.IntConstant, *symbolic.BoolConstant, *symbolic.FloatConstant, *symbolic.SymbolicVariable:
+		return expression
+	}
 	value, err := interpreter.Analyser.Z3Translator.TranslateExpression(expression)
 	if err != nil {
 		panic(fmt.Sprintf("analysis: %v", err))
@@ -297,7 +386,7 @@ func (interpreter *Interpreter) fold(expression symbolic.SymbolicExpression) sym
 			return symbolic.NewBigIntConstant(number, expression.Type())
 		}
 	}
-	return expression
+	return &translatedValue{expression: expression, value: simplified}
 }
 
 func expressionType(t types.Type) symbolic.ExpressionType {
